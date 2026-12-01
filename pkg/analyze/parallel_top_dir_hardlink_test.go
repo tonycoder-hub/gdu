@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/dundee/gdu/v6/pkg/fs"
@@ -93,4 +94,36 @@ func TestTopDirAnalyzeHardLinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// a is read before b and given enough files to finish last. Its hard link is
+// still the one counted: the claim must not follow whichever goroutine
+// reaches the file first.
+func TestTopDirHardLinkFollowsNameOrder(t *testing.T) {
+	root := t.TempDir()
+	slow := filepath.Join(root, "a")
+	fast := filepath.Join(root, "b")
+	require.NoError(t, os.Mkdir(slow, 0o755))
+	require.NoError(t, os.Mkdir(fast, 0o755))
+	data := filepath.Join(slow, "data")
+	writeSized(t, data, 100_000, zeroTime)
+	for i := range 200 {
+		require.NoError(t, os.WriteFile(filepath.Join(slow, "f"+strconv.Itoa(i)), []byte("x"), 0o600))
+	}
+	require.NoError(t, os.Link(data, filepath.Join(fast, "data")))
+
+	var pads int64
+	for i := range 200 {
+		pads += usageOf(t, filepath.Join(slow, "f"+strconv.Itoa(i)))
+	}
+	fileUsage := usageOf(t, data)
+	dir := CreateTopDirAnalyzer().AnalyzeDir(context.Background(), root, Options{})
+	dir.UpdateStats(false)
+
+	usage := map[string]int64{}
+	for item := range dir.GetFiles(fs.SortByName, fs.SortAsc) {
+		usage[item.GetName()] = item.GetUsage()
+	}
+	assert.Equal(t, usageOf(t, slow)+pads+fileUsage, usage["a"])
+	assert.Equal(t, usageOf(t, fast), usage["b"])
 }
