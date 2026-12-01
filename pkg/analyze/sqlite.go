@@ -902,7 +902,9 @@ func (a *SqliteAnalyzer) AnalyzeDir(ctx context.Context, path string, opts Optio
 		a.failed.Store(true)
 	}
 
-	root := walkTree[*sqliteDir](&a.BaseAnalyzer, s, sqliteSink{a: a, scan: s}, path, true)
+	sink := &sqliteSink{a: a, scan: s, root: path}
+	root := walkTree[*sqliteDir](&a.BaseAnalyzer, s, sink, path, true)
+	sink.keepFirstHardLinks()
 
 	// Commit bulk insert transaction
 	if err := a.storage.EndBulkInsert(); err != nil {
@@ -923,10 +925,29 @@ func (a *SqliteAnalyzer) AnalyzeDir(ctx context.Context, path string, opts Optio
 type sqliteDir struct {
 	id       int64
 	parentID *int64
+	parent   *sqliteDir
 	name     string
+	path     string
 	totals   *runningTotals
 	// item is the directory as stored, once it is closed
 	item *SqliteItem
+}
+
+// sqliteLinkHit is one hard link inserted while a SQLite scan was walking
+// in parallel. ancestors are the directories whose stored totals include it,
+// nearest first.
+type sqliteLinkHit struct {
+	id        int64
+	key       inodeKey
+	order     linkMeetOrder
+	size      int64
+	usage     int64
+	mtime     time.Time
+	flag      rune
+	ancestors []*sqliteDir
+	// counted is the copy stored with its size. The walk measures that one
+	// only; keepFirstHardLinks moves the size if another copy sorts first.
+	counted bool
 }
 
 // sqliteSink inserts every directory and file of a scan into SQLite, totaling
@@ -935,12 +956,16 @@ type sqliteDir struct {
 type sqliteSink struct {
 	a    *SqliteAnalyzer
 	scan *scan
+	root string
+	mu   sync.Mutex
+	hits []sqliteLinkHit
 }
 
-func (s sqliteSink) openDir(parent *sqliteDir, path string, root bool) (*sqliteDir, bool) {
-	dir := &sqliteDir{name: filepath.Base(path)}
+func (s *sqliteSink) openDir(parent *sqliteDir, path string, root bool) (*sqliteDir, bool) {
+	dir := &sqliteDir{name: filepath.Base(path), path: path}
 	if !root {
 		dir.parentID = &parent.id
+		dir.parent = parent
 	}
 	mtime, ownUsage, _ := dirStats(path)
 	dir.totals = newRunningTotals(mtime, ownUsage)
@@ -955,15 +980,18 @@ func (s sqliteSink) openDir(parent *sqliteDir, path string, root bool) (*sqliteD
 	return dir, true
 }
 
-func (sqliteSink) readDir(dir *sqliteDir, _ string, err error, entries int) {
+func (*sqliteSink) readDir(dir *sqliteDir, _ string, err error, entries int) {
 	dir.totals.setFlag(getDirFlag(err, entries))
 }
 
-func (s sqliteSink) resolveOptions(*sqliteDir) resolveOptions {
+func (s *sqliteSink) resolveOptions(*sqliteDir) resolveOptions {
+	// The first goroutine to meet a hard link is the one measured, so a
+	// shared extent is not read twice. keepFirstHardLinks moves that
+	// measurement if another copy sorts first.
 	return resolveOptions{browseArchives: true, links: &s.scan.links}
 }
 
-func (s sqliteSink) addFile(dir *sqliteDir, entry *fileEntry) int64 {
+func (s *sqliteSink) addFile(dir *sqliteDir, entry *fileEntry) int64 {
 	mtime := entry.info.ModTime()
 	if archive := entry.archive; archive != nil {
 		archiveID, err := s.a.insertItemLocked(
@@ -979,27 +1007,104 @@ func (s sqliteSink) addFile(dir *sqliteDir, entry *fileEntry) int64 {
 		return archive.GetUsage()
 	}
 
-	// a file met through another hard link before is counted there
 	size, usage := entry.info.Size(), entry.usage
 	if entry.duplicate {
 		size, usage = 0, 0
 	}
-	_, err := s.a.insertItemLocked(&dir.id, entry.name, false, size, usage, mtime, 1, entry.link.ino, entry.flag)
+	id, err := s.a.insertItemLocked(&dir.id, entry.name, false, size, usage, mtime, 1, entry.link.ino, entry.flag)
 	if err != nil {
 		slog.Warn("storing file", "name", entry.name, "err", err)
 		return 0
+	}
+	if entry.link != (inodeKey{}) {
+		s.noteLink(dir, entry, id, mtime, size, usage)
 	}
 	dir.totals.addEntry(1, size, usage, mtime, entry.flag, false)
 	return usage
 }
 
-func (sqliteSink) fileError(dir *sqliteDir) {
+func (s *sqliteSink) noteLink(dir *sqliteDir, entry *fileEntry, id int64, mtime time.Time, size, usage int64) {
+	var ancestors []*sqliteDir
+	for anc := dir; anc != nil; anc = anc.parent {
+		ancestors = append(ancestors, anc)
+	}
+	hit := sqliteLinkHit{
+		id:        id,
+		key:       entry.link,
+		order:     linkMeetOrderOf(s.root, dir.path, entry.name),
+		size:      size,
+		usage:     usage,
+		mtime:     mtime,
+		flag:      entry.flag,
+		ancestors: ancestors,
+		counted:   !entry.duplicate,
+	}
+	s.mu.Lock()
+	s.hits = append(s.hits, hit)
+	s.mu.Unlock()
+}
+
+// keepFirstHardLinks moves each hard link's counted size to the copy a
+// name-ordered walk would have met first. It runs before the bulk insert
+// is committed.
+func (s *sqliteSink) keepFirstHardLinks() {
+	if len(s.hits) == 0 {
+		return
+	}
+	best := make(map[inodeKey]int, len(s.hits))
+	counted := make(map[inodeKey]int, len(s.hits))
+	for i := range s.hits {
+		hit := &s.hits[i]
+		j, ok := best[hit.key]
+		if !ok || hit.order.before(s.hits[j].order) {
+			best[hit.key] = i
+		}
+		if hit.counted {
+			counted[hit.key] = i
+		}
+	}
+	for key, want := range best {
+		have, ok := counted[key]
+		if !ok || have == want {
+			continue
+		}
+		s.moveLink(&s.hits[have], &s.hits[want])
+	}
+}
+
+func (s *sqliteSink) moveLink(from, to *sqliteLinkHit) {
+	if err := s.a.updateDirLocked(to.id, from.size, from.usage, 1, to.mtime, to.flag); err != nil {
+		slog.Warn("moving hard link", "err", err)
+	}
+	if err := s.a.updateDirLocked(from.id, 0, 0, 1, from.mtime, from.flag); err != nil {
+		slog.Warn("clearing duplicate hard link", "err", err)
+	}
+	s.adjustAncestors(from, -from.size, -from.usage)
+	s.adjustAncestors(to, from.size, from.usage)
+}
+
+func (s *sqliteSink) adjustAncestors(hit *sqliteLinkHit, size, usage int64) {
+	for _, anc := range hit.ancestors {
+		if anc.item == nil {
+			continue
+		}
+		anc.item.size += size
+		anc.item.usage += usage
+		if err := s.a.updateDirLocked(
+			anc.item.id, anc.item.size, anc.item.usage, anc.item.itemCount, anc.item.mtime, anc.item.flag,
+		); err != nil {
+			slog.Warn("updating hard link totals", "name", anc.name, "err", err)
+		}
+	}
+}
+
+func (*sqliteSink) fileError(dir *sqliteDir) {
 	dir.totals.setFlag('!')
 }
 
-func (sqliteSink) entriesDone(*sqliteDir) {}
+func (*sqliteSink) entriesDone(*sqliteDir) {}
 
-func (s sqliteSink) closeDir(dir *sqliteDir) {
+func (s *sqliteSink) closeDir(dir *sqliteDir) {
 	itemCount, size, usage, mtime, flag := dir.totals.result(s.scan.filteringFiles())
 	if err := s.a.updateDirLocked(dir.id, size, usage, itemCount, mtime, flag); err != nil {
 		slog.Warn("updating directory", "name", dir.name, "err", err)
@@ -1018,7 +1123,7 @@ func (s sqliteSink) closeDir(dir *sqliteDir) {
 	}
 }
 
-func (sqliteSink) addDir(parent, child *sqliteDir) {
+func (*sqliteSink) addDir(parent, child *sqliteDir) {
 	item := child.item
 	parent.totals.addEntry(item.itemCount, item.size, item.usage, item.mtime, item.flag, true)
 }
