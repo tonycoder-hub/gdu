@@ -5,6 +5,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -36,4 +37,29 @@ func TestHardLinksAreCountedOnceAcrossRescans(t *testing.T) {
 	s.Rescan(ctx, root, nil)
 	assert.Equal(t, usage, s.Root().GetUsage())
 	assert.Equal(t, fs.DisplayedItemCount(root), fs.DisplayedItemCount(s.Root()))
+}
+
+// Rescanning the directory that holds the counted link must not hand that
+// link to a sibling. The rescanned directory used to be appended, so it
+// became the last entry and the sibling, now first, took the usage.
+func TestRescanKeepsHardLinkOnTheDirectoryThatHadIt(t *testing.T) {
+	path := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(path, "a"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(path, "b"), 0o755))
+	data := filepath.Join(path, "a", "data")
+	writeFile(t, data, strings.Repeat("x", 100_000))
+	require.NoError(t, os.Link(data, filepath.Join(path, "b", "data")))
+
+	s := newSession(analyze.CreateAnalyzer())
+	root := s.Scan(ctx, []string{path}, nil)
+	aUsage := child(t, root, "a").GetUsage()
+	bUsage := child(t, root, "b").GetUsage()
+	total := root.GetUsage()
+	require.Greater(t, aUsage, bUsage)
+
+	s.Rescan(ctx, child(t, root, "a"), nil)
+
+	assert.Equal(t, aUsage, child(t, s.Root(), "a").GetUsage())
+	assert.Equal(t, bUsage, child(t, s.Root(), "b").GetUsage())
+	assert.Equal(t, total, s.Root().GetUsage())
 }
