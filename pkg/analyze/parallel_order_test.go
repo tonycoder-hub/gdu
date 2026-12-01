@@ -7,11 +7,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A parallel scan meets subdirectories in read order, then attaches each one
-// when its walk finishes. Totals charge a hard-linked file to the first of
-// its links in that list, so the list has to stay in read order: completion
-// order changes which directory is charged when the scan is repeated, as it
-// is on refresh.
+// A parallel scan attaches each subdirectory when its walk finishes. Totals
+// charge a hard-linked file to the first of its links in that list, so the
+// list has to be sorted by name: os.ReadDir returns that order, and leaving
+// the completion order in place moves the usage on refresh.
 func TestHardLinkUsageFollowsReadOrderNotCompletionOrder(t *testing.T) {
 	a := &BaseAnalyzer{}
 	a.Init()

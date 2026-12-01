@@ -41,21 +41,10 @@ func (a *BaseAnalyzer) analyzeTree(ctx context.Context, path string, opts Option
 type treeSink struct {
 	a       *BaseAnalyzer
 	preview *preview
-	// orderMu guards subdirOrder and nextSubdir. openDir records the read
-	// order of a subdirectory; closeDir reads it back once every subdirectory
-	// has been attached, which the walk does from several goroutines.
-	orderMu     sync.Mutex
-	subdirOrder map[*Dir]int
-	nextSubdir  map[*Dir]int
 }
 
 func newTreeSink(a *BaseAnalyzer) *treeSink {
-	return &treeSink{
-		a:           a,
-		preview:     &preview{},
-		subdirOrder: make(map[*Dir]int),
-		nextSubdir:  make(map[*Dir]int),
-	}
+	return &treeSink{a: a, preview: &preview{}}
 }
 
 // shared returns the lock to hold while changing dir: the preview's for the
@@ -79,12 +68,6 @@ func (s *treeSink) openDir(parent *Dir, path string, root bool) (*Dir, bool) {
 		s.a.setCurrentDir(s.preview)
 	} else {
 		dir.Parent = parent
-		// Recorded before the subdirectory is walked, so it is the order the
-		// directory was read in, not the order its walk finishes.
-		s.orderMu.Lock()
-		s.subdirOrder[dir] = s.nextSubdir[parent]
-		s.nextSubdir[parent]++
-		s.orderMu.Unlock()
 	}
 	return dir, true
 }
@@ -121,14 +104,11 @@ func (s *treeSink) fileError(dir *Dir) {
 
 func (*treeSink) entriesDone(*Dir) {}
 
-// closeDir puts dir's subdirectories back into the order they were read.
-// addDir appends each one as its walk finishes, and the totals charge a
-// hard-linked file to the first of its links in that list. Leaving the
-// completion order in place moves the usage between directories whenever
-// the scan runs again, as a refresh does.
+// closeDir sorts dir's subdirectories by name. addDir appends each one as its
+// walk finishes, and the totals charge a hard-linked file to the first of its
+// links in that list. os.ReadDir already returns entries in name order, so
+// this is the order a sequential walk would have attached them.
 func (s *treeSink) closeDir(dir *Dir) {
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
 	// The root is already visible to a preview, which reads its entries.
 	// A directory below it is not attached yet, so only its own walk touches it.
 	if dir == s.preview.root {
@@ -144,17 +124,13 @@ func (s *treeSink) closeDir(dir *Dir) {
 		start--
 	}
 	subs := dir.Files[start:]
-	slices.SortStableFunc(subs, func(a, b fs.Item) int {
-		return cmp.Compare(s.subdirOrder[a.(*Dir)], s.subdirOrder[b.(*Dir)])
+	slices.SortFunc(subs, func(a, b fs.Item) int {
+		return cmp.Compare(a.GetName(), b.GetName())
 	})
-	for _, item := range subs {
-		delete(s.subdirOrder, item.(*Dir))
-	}
-	delete(s.nextSubdir, dir)
 }
 
 // addDir attaches child to its parent, which the goroutines closing its
-// subdirectories may do at once. closeDir restores read order once they all
+// subdirectories may do at once. closeDir sorts them by name once they all
 // have been attached.
 func (s *treeSink) addDir(parent, child *Dir) {
 	s.preview.mu.Lock()
